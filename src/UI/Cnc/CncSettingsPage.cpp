@@ -8,8 +8,7 @@
  * panel's flash straight away (no SAVE button). ACCENT COLOR restarts the panel, as there.
  *
  * Page 2 CUSTOMIZATION is the machine's: its values are globals in 0:/sys/cnc-settings.g.
- *   PROBE MODE     AUTO / SEMI-AUTO / MANUAL / NXT  global.cncProbeMode 0 / 1 / 2 / 3 (NXT: only while
- *                  MillenniumOS NeXT is loaded, global.nxtLoaded; otherwise the PROBE page uses AUTO)
+ *   PROBE MODE     AUTO / SEMI-AUTO / MANUAL     global.cncProbeMode 0 / 1 / 2
  *   TOOL HOLDER    ER COLLET / TOOL HOLDER       global.cncMeasureAfterChange true / false
  *   REMEMBER TOOL  toggle                        global.cncRememberTool
  *   TOOL SETTER    toggle                        global.cncToolSetter
@@ -73,7 +72,7 @@ namespace
 		{ evSettingsAccentOpen, evSettingsBrightnessOpen, evSettingsVolumeOpen, evSettingsInfoTimeoutOpen, evSettingsAlwaysDimToggle,
 		  evSettingsTouchOpen, evInvertX, evInvertY, evSettingsBaudOpen };
 	constexpr unsigned int RamTile = NumPanelTiles;			// tile 9: RAM monitor
-	constexpr unsigned int AboutTile = RamTile + 1;			// tile 10: ABOUT (versions, NeXT, machine settings)
+	constexpr unsigned int AboutTile = RamTile + 1;			// tile 10: ABOUT (versions, machine settings)
 
 	ModernTextButton *dimmingTile;
 	StaticTextField *ramField;
@@ -99,7 +98,7 @@ namespace
 		{ "PROBE MODE", "TOOL HOLDER", "REMEMBER TOOL", "TOOL SETTER", "SLOW JOG F", "COOL / VAC", "CUSTOM 1", "CUSTOM 2", "CUSTOM 3" };
 	ModernTextButton *rememberTile, *setterTile;
 
-	const char * const ProbeModeLabels[] = { "AUTO", "SEMI-AUTO", "MANUAL", "NXT" };
+	const char * const ProbeModeLabels[] = { "AUTO", "SEMI-AUTO", "MANUAL" };
 	const char * const ToolHolderLabels[] = { "ER COLLET", "TOOL HOLDER" };
 	const char * const AuxLabels[] = { "COOLANT", "VACUUM" };
 	const char * const CustomLabels[] = { "MACRO", "LABEL", "CLEAR" };
@@ -126,38 +125,6 @@ namespace
 	} machine,
 	  incoming;											// a global reply being received: taken over when complete
 	bool receiving = false;
-
-	// MillenniumOS NeXT globals (read only; a global the machine does not have means "not there")
-	struct Nxt
-	{
-		bool loaded = false, touchProbe = false, toolSetter = false, fourthAxis = false;
-		int8_t probeTool = -1;							// nxtProbeToolID
-		uint8_t touchProbeK = 0;						// nxtTouchProbeID
-	} nxt, incomingNxt;
-	constexpr uint8_t NxtModeIndex = 3;					// cncProbeMode of NXT
-
-	CncProbe::Mode EffectiveProbeMode()
-	{
-		return (machine.probeMode == NxtModeIndex && !nxt.loaded) ? CncProbe::Mode::Auto : (CncProbe::Mode)machine.probeMode;
-	}
-
-	bool ProbeModeAllowed(size_t choice)
-	{
-		return choice != NxtModeIndex || nxt.loaded;
-	}
-
-	// PROBE page mode and the probe it shows (K0, or NeXT's touch probe in NXT mode)
-	size_t shownProbe = 0;
-	void ApplyProbeMode()
-	{
-		CncProbe::SetMode(EffectiveProbeMode());
-		const size_t k = CncSettings::ProbeIndex();
-		if (k != shownProbe)
-		{
-			shownProbe = k;
-			CncRequestSensors();						// its value comes with the next sensors reply
-		}
-	}
 	uint32_t presentMask = 0;							// bit per Global: the machine has this global
 	uint32_t incomingPresent = 0;						// same, for the reply being received
 	bool verifyReadback = false;						// the next complete reply must equal what we wrote
@@ -332,7 +299,7 @@ namespace
 
 	void ApplyMachine()
 	{
-		ApplyProbeMode();
+		CncProbe::SetMode((CncProbe::Mode)machine.probeMode);
 		CncControl::SetJogFeed(machine.jogFeed);
 		ApplyJogIcons();
 		if (strcmp(AuxLabel(), machine.auxVacuum ? "VACUUM" : "COOLANT") != 0)
@@ -581,14 +548,13 @@ namespace
 		FactoryReset();
 	}
 
-	// ABOUT: what runs on the panel and what it knows of the machine (a missing NeXT or settings shows here)
+	// ABOUT: what runs on the panel and whether it has read the machine's settings
 	void ShowAbout()
 	{
-		static String<200> about;
-		about.printf("CNC UI %s (mill)\nPanel firmware %s\nMachine settings: %s\nMillenniumOS NeXT: %s",
+		static String<160> about;
+		about.printf("CNC UI %s (mill)\nPanel firmware %s\nMachine settings: %s",
 						VERSION_CNC, VERSION_TEXT,
-						!Connected() ? "-" : (globalsKnown ? "READ" : "NOT READ"),
-						!Connected() ? "-" : (nxt.loaded ? "LOADED" : "NOT FOUND"));
+						!Connected() ? "-" : (globalsKnown ? "READ" : "NOT READ"));
 		CncPopup::Info("ABOUT", about.c_str());
 	}
 
@@ -851,7 +817,7 @@ namespace
 		switch (item)
 		{
 		case MProbeMode:
-			CncPopup::Choose("PROBE MODE", ProbeModeLabels, ARRAY_SIZE(ProbeModeLabels), machine.probeMode, ProbeModeAllowed, ProbeModeChosen, 0, false, 2);	// 2 x 2: SEMI-AUTO (110 px) does not fit a 4-in-a-row choice (95 px)
+			CncPopup::Choose("PROBE MODE", ProbeModeLabels, ARRAY_SIZE(ProbeModeLabels), machine.probeMode, nullptr, ProbeModeChosen, 0);
 			break;
 
 		case MToolHolder:
@@ -1085,7 +1051,6 @@ namespace CncSettings
 	void GlobalsArriving()
 	{
 		incoming = Machine();							// a global the machine does not have means its default
-		incomingNxt = Nxt();
 		incomingPresent = 0;
 		receiving = true;
 	}
@@ -1102,8 +1067,6 @@ namespace CncSettings
 			return;										// cut short: the seq is asked for again
 		}
 		globalsKnown = true;
-		nxt = incomingNxt;								// read only: always the machine's
-		ApplyProbeMode();								// NXT comes and goes with NeXT
 		if (!writing && !ignoring)						// otherwise ours are newer
 		{
 			if (verifyReadback)
@@ -1127,19 +1090,6 @@ namespace CncSettings
 		{
 			return;
 		}
-		if (strncmp(name, "nxt", 3) == 0)				// MillenniumOS NeXT
-		{
-			bool b = false;
-			const bool isBool = ParseBool(data, b);
-			const int n = atoi(data);
-			if (strcmp(name, "nxtLoaded") == 0) { incomingNxt.loaded = isBool && b; }
-			else if (strcmp(name, "nxtFeatureTouchProbe") == 0) { incomingNxt.touchProbe = isBool && b; }
-			else if (strcmp(name, "nxtFeatureToolSetter") == 0) { incomingNxt.toolSetter = isBool && b; }
-			else if (strcmp(name, "nxtFeatureFourthAxis") == 0) { incomingNxt.fourthAxis = isBool && b; }
-			else if (strcmp(name, "nxtProbeToolID") == 0) { incomingNxt.probeTool = (data[0] >= '0' && data[0] <= '9' && n < 128) ? (int8_t)n : -1; }
-			else if (strcmp(name, "nxtTouchProbeID") == 0) { incomingNxt.touchProbeK = (n >= 0 && n < 10) ? (uint8_t)n : 0; }
-			return;
-		}
 		size_t g = 0;
 		while (g < NumGlobals && strcasecmp(name, GlobalNames[g]) != 0)
 		{
@@ -1155,7 +1105,7 @@ namespace CncSettings
 		case Global::ProbeMode:
 			{
 				const int m = atoi(data);
-				if (m >= 0 && m <= (int)NxtModeIndex)
+				if (m >= 0 && m <= 2)
 				{
 					incoming.probeMode = (uint8_t)m;
 				}
@@ -1205,24 +1155,6 @@ namespace CncSettings
 	{
 		return machine.toolSetter;
 	}
-
-	// Read one by one (M409 K"global.<name>"): the whole global object, with MillenniumOS NeXT's ~190 globals,
-	// is too big for the machine's reply buffers ({"err":-1}), so none of it would arrive
-	const char *GlobalName(size_t i)
-	{
-		static const char * const NxtNames[] =
-		{
-			"nxtLoaded", "nxtProbeToolID", "nxtTouchProbeID", "nxtFeatureTouchProbe", "nxtFeatureToolSetter", "nxtFeatureFourthAxis"
-		};
-		return (i < NumGlobals) ? GlobalNames[i] : (i < NumGlobals + ARRAY_SIZE(NxtNames)) ? NxtNames[i - NumGlobals] : nullptr;
-	}
-
-	bool NxtActive() { return nxt.loaded && machine.probeMode == NxtModeIndex; }
-	int NxtProbeTool() { return nxt.probeTool; }
-	bool NxtToolSetter() { return nxt.toolSetter; }
-	bool NxtTouchProbe() { return nxt.touchProbe; }
-	bool NxtFourthAxis() { return nxt.fourthAxis; }
-	size_t ProbeIndex() { return NxtActive() ? nxt.touchProbeK : 0; }
 
 	JogIcon JogIconPair(size_t axis)
 	{

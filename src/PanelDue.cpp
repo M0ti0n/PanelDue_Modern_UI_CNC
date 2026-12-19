@@ -565,13 +565,6 @@ static FieldTableEntry fieldTable[] =
 	{ rcvCncGlobal,						"global:cncCustom2Macro" },
 	{ rcvCncGlobal,						"global:cncCustom3Label" },
 	{ rcvCncGlobal,						"global:cncCustom3Macro" },
-	// MillenniumOS NeXT: detection and what WCS > PROBE / TOOLS need in NXT mode
-	{ rcvCncGlobal,						"global:nxtLoaded" },
-	{ rcvCncGlobal,						"global:nxtProbeToolID" },
-	{ rcvCncGlobal,						"global:nxtTouchProbeID" },
-	{ rcvCncGlobal,						"global:nxtFeatureTouchProbe" },
-	{ rcvCncGlobal,						"global:nxtFeatureToolSetter" },
-	{ rcvCncGlobal,						"global:nxtFeatureFourthAxis" },
 #endif
 
 	// M409 K"state" response
@@ -775,18 +768,12 @@ static struct Seq *FindSeqByKey(const char *key)
 
 #if CNC_UI
 // seqs.global changes with every "set global", even to the same value. Macros that set globals all the time
-// (MillenniumOS NeXT's maintenance daemon: every 250 ms) would have the panel fetch the whole global object
-// (several KB) without a break. A change is fetched at most every GlobalMinInterval; the panel's own writes
+// (e.g. MillenniumOS NeXT's maintenance daemon: every 250 ms) would have the panel fetch the whole global object
+// without a break. A change is fetched at most every GlobalMinInterval; the panel's own writes
 // (CncRequestGlobals) are fetched at once.
 static uint32_t lastGlobalFetch = 0;
 static bool globalDeferred = false;
 static constexpr uint32_t GlobalMinInterval = 5000;
-
-// The globals are read one by one (M409 K"global.<name>"), the names from UI::CncGlobalName(): with MillenniumOS
-// NeXT installed the whole global object is too big for the machine's reply buffers ({"err":-1}). One "global"
-// seq update = one sweep over the names; the settings take the values over at its end.
-static size_t globalSweep = 0;							// index of the name requested next / being answered
-static bool globalSweepChanged = false;					// seqs.global changed during a sweep: sweep again later
 #endif
 
 static void UpdateSeq(const ReceivedDataEvent seqid, int32_t val)
@@ -800,11 +787,6 @@ static void UpdateSeq(const ReceivedDataEvent seqid, int32_t val)
 				dbg("%s %d -> %d\n", seqs[i].key, seqs[i].lastSeq, val);
 				seqs[i].lastSeq = val;
 #if CNC_UI
-				if (seqid == rcvSeqsGlobal && globalSweep != 0)
-				{
-					globalSweepChanged = true;			// in the middle of a sweep: another one after it
-					continue;
-				}
 				if (seqid == rcvSeqsGlobal && seqs[i].state != SeqStateInit)
 				{
 					const uint32_t now = SystemTick::GetTickCount();
@@ -882,27 +864,11 @@ static void ResetSeqs()
 }
 
 #if CNC_UI
-// WCS > PROBE: the probe shown changed (NXT mode): ask for the sensors again
-void CncRequestSensors()
-{
-	for (size_t i = 0; i < ARRAY_SIZE(seqs); ++i)
-	{
-		if (seqs[i].event == rcvOMKeySensors && seqs[i].state == SeqStateOk)
-		{
-			seqs[i].state = SeqStateUpdate;
-		}
-	}
-}
-
 // SYSTEM > SETTINGS: ask for the machine's globals again (after writing cnc-settings.g)
 void CncRequestGlobals()
 {
 	lastGlobalFetch = SystemTick::GetTickCount();
 	globalDeferred = false;
-	if (globalSweep != 0)
-	{
-		globalSweepChanged = true;						// the sweep under way may have read older values
-	}
 	for (size_t i = 0; i < ARRAY_SIZE(seqs); ++i)
 	{
 		if (seqs[i].event == rcvOMKeyGlobal && seqs[i].state == SeqStateOk)
@@ -1411,22 +1377,9 @@ static void EndReceivedMessage()
 	if (currentRespSeq != nullptr)
 	{
 #if CNC_UI
-		if (currentRespSeq->event == rcvOMKeyGlobal && !outOfBuffers)
+		if (currentRespSeq->event == rcvOMKeyGlobal)
 		{
-			// One global answered: on to the next name (asked after the next status poll, so the DRO keeps
-			// moving during a sweep), or the sweep is complete
-			++globalSweep;
-			if (UI::CncGlobalName(globalSweep) == nullptr)
-			{
-				globalSweep = 0;
-				UI::CncGlobalsDone(true);				// SYSTEM > SETTINGS takes the values over
-				if (globalSweepChanged)
-				{
-					globalSweepChanged = false;
-					globalDeferred = true;				// PollDeferredGlobals() starts another sweep
-					lastGlobalFetch = SystemTick::GetTickCount();
-				}
-			}
+			UI::CncGlobalsDone(!outOfBuffers);			// SYSTEM > SETTINGS takes the values over
 		}
 #endif
 		currentRespSeq->state = outOfBuffers ? SeqStateError : SeqStateOk;
@@ -1546,20 +1499,6 @@ static void ProcessReceivedValue(StringRef id, const char data[], const size_t i
 		// else replace "result" by "key" (do NOT replace anything beyond "result" as there might be an _ecv_array modifier)
 
 		id.Erase(0, 6);
-#if CNC_UI
-		if (currentRespSeq != nullptr && currentRespSeq->event == rcvOMKeyGlobal)
-		{
-			// M409 K"global.<name>": the value itself is the result. null = the machine has no such global.
-			const char * const name = UI::CncGlobalName(globalSweep);
-			if (name == nullptr || id.strlen() != 0 || strcmp(data, "null") == 0)
-			{
-				return;
-			}
-			id.copy("global:");
-			id.cat(name);
-		}
-		else
-#endif
 		if (currentRespSeq != nullptr)
 		{
 			currentResponseType = currentRespSeq->seqid;
@@ -1598,12 +1537,6 @@ static void ProcessReceivedValue(StringRef id, const char data[], const size_t i
 			{
 				currentRespSeq = currentReqSeq;
 			}
-#if CNC_UI
-			else if (currentReqSeq && currentReqSeq->event == rcvOMKeyGlobal && StringStartsWith(data, "global."))
-			{
-				currentRespSeq = currentReqSeq;			// one global of the sweep (key "global.<name>")
-			}
-#endif
 			else
 			{
 				currentRespSeq = FindSeqByKey(data);
@@ -1629,7 +1562,11 @@ static void ProcessReceivedValue(StringRef id, const char data[], const size_t i
 			case rcvOMKeyTools:
 				lastTool = -1;
 				break;
-
+#if CNC_UI
+			case rcvOMKeyGlobal:
+				UI::CncGlobalsArriving();			// the machine's settings follow (maybe none)
+				break;
+#endif
 			default:
 				break;
 			}
@@ -2191,11 +2128,7 @@ static void ProcessReceivedValue(StringRef id, const char data[], const size_t i
 	// Sensors section
 	case rcvSensorsProbeValue:
 		{
-#if CNC_UI
-			if (indices[0] == UI::CncProbeIndex() && indices[1] == 0)	// K0, or NeXT's touch probe in NXT mode
-#else
 			if (indices[0] == 0 && indices[1] == 0)			// currently we only handle one probe with one value
-#endif
 			UI::UpdateZProbe(data);
 		}
 		break;
@@ -3450,18 +3383,6 @@ int main(void)
 					if (currentReqSeq != nullptr)
 					{
 						dbg("requesting %s\n", currentReqSeq->key);
-#if CNC_UI
-						if (currentReqSeq->event == rcvOMKeyGlobal)
-						{
-							if (globalSweep == 0)
-							{
-								UI::CncGlobalsArriving();	// a sweep starts: the values follow one by one
-							}
-							const char * const name = UI::CncGlobalName(globalSweep);
-							SerialIo::Sendf("M409 K\"global.%s\" F\"v\"\n", (name != nullptr) ? name : "");
-						}
-						else
-#endif
 						SerialIo::Sendf("M409 K\"%s\" F\"%s\"\n", currentReqSeq->key, currentReqSeq->flags);
 						lastPollTime = SystemTick::GetTickCount();
 					}
@@ -3487,19 +3408,6 @@ int main(void)
 						{
 							SerialIo::Sendf("M409 F\"d99fp\"\n");
 						}
-#if CNC_UI
-						// A globals sweep goes on after each status poll (one name per turn)
-						if (globalSweep != 0)
-						{
-							for (size_t i = 0; i < ARRAY_SIZE(seqs); ++i)
-							{
-								if (seqs[i].event == rcvOMKeyGlobal && seqs[i].state == SeqStateOk)
-								{
-									seqs[i].state = SeqStateUpdate;
-								}
-							}
-						}
-#endif
 						lastPollTime = SystemTick::GetTickCount();
 					}
 				}
